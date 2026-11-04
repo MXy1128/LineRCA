@@ -1,13 +1,13 @@
-"""CEAF：使用一个可学习参数融合拓扑证据和个体证据。"""
+"""Single-parameter fusion of propagation and individual-change evidence."""
 import torch
 from torch import nn
 
 
 class AdaptiveEvidenceFusion(nn.Module):
-    """实现 gamma*ICD + (1-gamma)*(GAT+MCE)。
+    """Compute gamma*change + (1-gamma)*propagation.
 
-    模块只有一个可训练标量 ``gamma_logit``；Sigmoid 后得到 0~1 的 gamma。
-    第二个权重由 1-gamma 自动确定，因此不存在额外门控网络。
+    The module contains one trainable scalar, ``gamma_logit``. Its sigmoid is
+    constrained to [0, 1], and the complementary branch weight is 1-gamma.
     """
 
     def __init__(self):

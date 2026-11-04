@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""根因实体排序的统一指标实现，所有模型必须调用这里以保证公平。"""
+"""Shared root-cause ranking metrics used by every evaluated model."""
 import numpy as np
 import pandas as pd
 
@@ -19,11 +19,11 @@ def normalize_by_scenario(df: pd.DataFrame, values: pd.Series | np.ndarray) -> p
 
 
 def ranking_metrics_arrays(y_true: np.ndarray, scores: np.ndarray, ks=DEFAULT_KS) -> dict[str,float]:
-    """评价多标签根因排序。
+    """Evaluate multi-label root-cause rankings.
 
-    论文沿用的 PR@K 实际含义是 Hit@K：前 K 个候选中只要命中一个真实根因即为 1。
-    MAP 考虑所有真实根因的位置，MRR 只看第一个真实根因的倒数排名，NDCG 同时
-    考虑相关性和排名折损。无根因的正常样本不参与定位指标。
+    PR@K follows the manuscript convention of Hit@K. MAP evaluates all true
+    causes, MRR evaluates the first true cause, and NDCG discounts by rank.
+    Normal samples without a root cause are excluded.
     """
     y=np.asarray(y_true);s=np.asarray(scores)
     if y.shape!=s.shape or y.ndim!=2:raise ValueError("y_true and scores must be equal 2-D arrays")
@@ -32,7 +32,7 @@ def ranking_metrics_arrays(y_true: np.ndarray, scores: np.ndarray, ks=DEFAULT_KS
     for truth,score in zip(y,s):
         total=int(truth.sum())
         if total<=0:continue
-        # rel 是按预测分数降序排列后的 0/1 相关性序列。
+        # Binary relevance ordered by descending predicted score.
         rel=truth[np.argsort(-score)].astype(int)
         first=np.flatnonzero(rel);rr.append(1.0/(first[0]+1) if len(first) else 0.0)
         for k in ks:
@@ -47,7 +47,7 @@ def ranking_metrics_arrays(y_true: np.ndarray, scores: np.ndarray, ks=DEFAULT_KS
 
 
 def localization_metrics(y_true: np.ndarray, scores: np.ndarray) -> dict[str, float]:
-    """按论文表格约定输出 PR、MAP、MRR、NDCG 的完整 K 取值。"""
+    """Return PR, MAP, MRR, and NDCG at manuscript reporting cutoffs."""
     metrics = ranking_metrics_arrays(y_true, scores, (1, 3, 4, 5, 7, 10))
     output = {f"PR@{k}": metrics[f"Hit@{k}"] for k in (1, 3, 5, 7, 10)}
     output.update({f"MAP@{k}": metrics[f"MAP@{k}"] for k in (3, 4, 5, 7, 10)})

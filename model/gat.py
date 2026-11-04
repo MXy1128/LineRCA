@@ -1,17 +1,17 @@
-"""两层 GAT、内嵌 MCE、MAD-ICD 与单参数 CEAF。"""
+"""Graph attention, MCE, robust change evidence, and scalar fusion."""
 from __future__ import annotations
 
 import math
 import torch
 from torch import nn
 
-from .ceaf import AdaptiveEvidenceFusion
-from .icd import build_icd
-from .mce import MeasurementConsistencyBranch
+from .aef import AdaptiveEvidenceFusion
+from .cpe import MeasurementConsistencyBranch
+from .rce import build_rce
 
 
 class GraphAttentionLayer(nn.Module):
-    """只沿给定邻接矩阵传播的多头图注意力层。"""
+    """Multi-head graph attention restricted to the supplied adjacency."""
 
     def __init__(self, input_dim, output_dim, heads=4, dropout=0.1):
         super().__init__()
@@ -44,10 +44,10 @@ class GraphAttentionLayer(nn.Module):
 
 
 class LineRCA(nn.Module):
-    """当前论文模型。
+    """LineRCA model used by the reported experiments.
 
-    拓扑路：两层 GAT；个体路：基于 Median/MAD 的 ICD；最终由只有
-    一个标量 gamma 的 CEAF 进行两路融合。
+    The propagation branch combines GAT and MCE. The individual-change branch
+    defaults to DM-BOCD. A learned scalar gamma fuses the two branches.
     """
 
     def __init__(
@@ -60,8 +60,8 @@ class LineRCA(nn.Module):
         heads=4,
         layers=2,
         dropout=0.15,
-        icd_method="dm_bocd",
-        icd_hazard=1.0 / 50.0,
+        rce_method="dm_bocd",
+        rce_hazard=1.0 / 50.0,
     ):
         super().__init__()
         self.node_embedding = nn.Parameter(torch.randn(num_nodes, hidden_dim) * 0.02)
@@ -79,22 +79,22 @@ class LineRCA(nn.Module):
             nn.Linear(hidden_dim, num_causes),
         )
         self.mce = MeasurementConsistencyBranch(consistency_dim, hidden_dim, num_causes)
-        self.icd_method = icd_method
-        self.icd = build_icd(
-            icd_method,
+        self.rce_method = rce_method
+        self.rce = build_rce(
+            rce_method,
             num_nodes,
             node_dim,
             hidden_dim,
             num_causes,
-            hazard=icd_hazard,
+            hazard=rce_hazard,
         )
         self.fusion = AdaptiveEvidenceFusion()
 
     def forward(self, node_window, consistency_window, adjacency, ablation="full"):
-        """返回融合结果和各模块证据。
+        """Return fused logits and branch-level evidence.
 
-        node_window 为 [B,T,N,F]，consistency_window 为 [B,T,C]。
-        weights 为 [B,2]，依次是拓扑路(GAT+MCE)和个体路(ICD)的权重。
+        ``node_window`` is [B,T,N,F], ``consistency_window`` is [B,T,C], and
+        ``weights`` contains propagation and individual-change weights.
         """
         batch = node_window.shape[0]
         current = node_window[:, -1]
@@ -120,16 +120,16 @@ class LineRCA(nn.Module):
         # rather than merely zeroing its already-computed output afterwards.
         individual = (
             torch.zeros_like(topological)
-            if ablation == "no_icd"
-            else self.icd(node_window)
+            if ablation in {"no_rce", "no_icd"}
+            else self.rce(node_window)
         )
         if ablation == "no_gat":
             logits = individual
             weights = individual.new_tensor([0.0, 1.0]).expand(batch, -1)
-        elif ablation == "no_icd":
+        elif ablation in {"no_rce", "no_icd"}:
             logits = topological
             weights = topological.new_tensor([1.0, 0.0]).expand(batch, -1)
-        elif ablation == "no_ceaf":
+        elif ablation in {"no_aef", "no_ceaf"}:
             logits = 0.5 * (topological + individual)
             weights = topological.new_tensor([0.5, 0.5]).expand(batch, -1)
         else:
@@ -138,8 +138,8 @@ class LineRCA(nn.Module):
         return {
             "logits": logits,
             "weights": weights,
-            "topology": topological,
+            "cpe": topological,
             "gat": gat_logits,
             "mce": mce_logits,
-            "icd": individual,
+            "rce": individual,
         }

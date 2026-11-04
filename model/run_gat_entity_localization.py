@@ -1,7 +1,7 @@
-"""LineRCA 的唯一训练入口。
+"""Train and evaluate LineRCA from a generated pandapower CSV.
 
-完整流程：读取一个 Pandapower CSV → 构造时间窗 → 学习 DyNOTEARS 图 →
-训练两层 GAT+ICD+CEAF → 根因类型打分 → 具体设备实体定位 → 计算排名指标。
+The pipeline builds temporal windows, estimates the DyNOTEARS graph, trains
+CPE/RCE/AEF, localizes cause entities, and computes ranking metrics.
 """
 from __future__ import annotations
 
@@ -39,11 +39,11 @@ DATA_FILES = {
     "non_technical": "non_technical_line_loss.csv",
     "mixed": "mixed_line_loss.csv",
 }
-ARCHITECTURE = "{layers}GAT+DyNOTEARS+(GAT-MCE)+{icd}-ICD+1P-CEAF"
+ARCHITECTURE = "{layers}GAT+DyNOTEARS+CPE+{rce}-RCE+AEF"
 
 
 def parse_args() -> argparse.Namespace:
-    """定义实验参数；默认值就是正式实验当前使用的配置。"""
+    """Define command-line arguments; defaults match the reported setup."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=DATA_FILES, default="mixed")
     parser.add_argument(
@@ -60,14 +60,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument(
-        "--icd-method", choices=("dm_bocd", "bocd", "mad"), default="dm_bocd",
-        help="ICD实现：dm_bocd为扩散分数匹配鲁棒BOCD，bocd为标准BOCD，mad为稳健基线",
+        "--rce-method", "--icd-method", dest="rce_method",
+        choices=("dm_bocd", "bocd", "mad"), default="dm_bocd",
+        help="RCE detector: robust DM-BOCD (default), standard BOCPD, or MAD.",
     )
     parser.add_argument(
         "--ablation",
-        choices=("full", "no_dynotears", "no_gat", "no_icd", "no_ceaf"),
+        choices=("full", "no_dynotears", "no_gat", "no_rce", "no_icd", "no_aef", "no_ceaf"),
         default="full",
-        help="单模块消融；full 为完整模型",
+        help="Single-component ablation; legacy no_icd/no_ceaf aliases remain supported.",
     )
     parser.add_argument("--dynotears-steps", type=int, default=120)
     parser.add_argument(
@@ -75,7 +76,7 @@ def parse_args() -> argparse.Namespace:
         help="DyNOTEARS edge-strength quantile used to sparsify the learned graph",
     )
     parser.add_argument(
-        "--icd-run-length", type=float, default=50.0,
+        "--rce-run-length", "--icd-run-length", dest="rce_run_length", type=float, default=50.0,
         help="Expected Dm-BOCD run length; the constant hazard is its reciprocal",
     )
     parser.add_argument("--entity-trees", type=int, default=400)
@@ -85,7 +86,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def causes_for(dataset: str) -> list[str]:
-    """根据数据集选择有效根因类型：技术 6 类、非技术 6 类或全部 12 类。"""
+    """Select six technical, six non-technical, or all twelve causes."""
     if dataset == "technical":
         return CAUSES[:6]
     if dataset == "non_technical":
@@ -94,7 +95,7 @@ def causes_for(dataset: str) -> list[str]:
 
 
 def make_logger(path: Path) -> logging.Logger:
-    """同时向日志文件和控制台输出，日志中保留每个 epoch 的信息。"""
+    """Write epoch-level messages to both the log file and console."""
     path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("line_rca_gat")
     logger.handlers.clear()
@@ -108,11 +109,7 @@ def make_logger(path: Path) -> logging.Logger:
 
 @torch.no_grad()
 def predict(model, loader, adjacency, device, ablation="full"):
-    """批量推理。
-
-    返回：根因类型概率 [样本数, 根因数]、三个分支的融合权重
-    [样本数, 3]，以及样本在当前 Dataset 中的行号。
-    """
+    """Return cause scores, two branch weights, and dataset row indices."""
     model.eval()
     score_batches, weight_batches, row_batches = [], [], []
     for node_features, consistency, _, row_indices in loader:
@@ -130,12 +127,11 @@ def predict(model, loader, adjacency, device, ablation="full"):
 
 
 def train_type_model(model, bundle, adjacency, active_indices, args, device, logger):
-    """训练根因类型评分网络，并用验证损失早停。
+    """Train cause-type scoring with validation-loss early stopping.
 
-    总损失 = 融合输出 BCE + 0.2 × 三个分支各自的 BCE。辅助损失保证
-    GAT、ICD、MCE 每个分支单独也能提供有效证据，避免融合层只依赖某一支。
+    The objective is fused-output BCE plus branch-level auxiliary BCE terms.
     """
-    # 正负样本不平衡明显，因此只用训练集计算每类的 BCE 正样本权重。
+    # Compute class weights from training labels only.
     positives = torch.zeros(len(active_indices))
     sample_count = 0
     for _, _, labels, _ in bundle.loaders["train"]:
@@ -161,9 +157,9 @@ def train_type_model(model, bundle, adjacency, active_indices, args, device, log
             optimizer.zero_grad()
             output = model(node_features, consistency, adjacency, args.ablation)
             loss = loss_function(output["logits"], labels)
-            auxiliary_branches = [] if args.ablation == "no_gat" else ["topology"]
-            if args.ablation != "no_icd":
-                auxiliary_branches.append("icd")
+            auxiliary_branches = [] if args.ablation == "no_gat" else ["cpe"]
+            if args.ablation not in {"no_rce", "no_icd"}:
+                auxiliary_branches.append("rce")
             loss += 0.2 * sum(
                 loss_function(output[branch], labels) for branch in auxiliary_branches
             )
@@ -172,7 +168,7 @@ def train_type_model(model, bundle, adjacency, active_indices, args, device, log
             optimizer.step()
             total_loss += loss.item() * len(labels)
 
-        # 验证阶段只评价融合 logits，不参与梯度更新。
+        # Validation evaluates fused logits without gradient updates.
         model.eval()
         validation_loss = 0.0
         validation_count = 0
@@ -193,7 +189,7 @@ def train_type_model(model, bundle, adjacency, active_indices, args, device, log
             stale_epochs = 0
         else:
             stale_epochs += 1
-        dm_omega = float(model.icd.omega.detach()) if hasattr(model.icd, "omega") else float("nan")
+        dm_omega = float(model.rce.omega.detach()) if hasattr(model.rce, "omega") else float("nan")
         logger.info(
             "MODEL/EPOCH %d/%d | train_loss=%.6f | val_loss=%.6f | best_val_loss=%.6f | gamma=%.6f | dm_omega=%.6f",
             epoch,
@@ -204,7 +200,7 @@ def train_type_model(model, bundle, adjacency, active_indices, args, device, log
             float(torch.sigmoid(model.fusion.gamma_logit).detach()),
             dm_omega,
         )
-        # 正式实验至少训练 min_epochs；之后验证损失连续 patience 轮不改善才早停。
+        # Apply patience-based stopping only after the minimum epoch count.
         if epoch >= args.min_epochs and stale_epochs >= args.patience:
             break
 
@@ -215,7 +211,7 @@ def train_type_model(model, bundle, adjacency, active_indices, args, device, log
 
 
 def main() -> None:
-    """串联训练、定位、评估和文件保存。"""
+    """Run training, localization, evaluation, and artifact export."""
     args = parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -229,14 +225,14 @@ def main() -> None:
     logger.info(
         "RUN/START | dataset=%s | architecture=%s | seed=%d | device=%s",
         args.dataset,
-        ARCHITECTURE.format(layers=args.layers, icd=args.icd_method.upper()),
+        ARCHITECTURE.format(layers=args.layers, rce=args.rce_method.upper()),
         args.seed,
         device,
     )
     logger.info("RUN/PARAMS | %s", json.dumps(vars(args), default=str))
     start_time = time.perf_counter()
 
-    # 第一阶段：读取时序数据，并学习“物理拓扑 ∪ 动态因果关系”融合图。
+    # Stage 1: load windows and combine physical and dynamic causal graphs.
     data_path = args.data_dir / DATA_FILES[args.dataset]
     bundle = load_data(data_path, args.window, args.batch_size, args.seed)
     active_indices = [bundle.labels.index(cause) for cause in causes]
@@ -259,8 +255,8 @@ def main() -> None:
         args.hidden,
         args.heads,
         args.layers,
-        icd_method=args.icd_method,
-        icd_hazard=1.0 / args.icd_run_length,
+        rce_method=args.rce_method,
+        rce_hazard=1.0 / args.rce_run_length,
     ).to(device)
     parameter_count = sum(value.numel() for value in model.parameters() if value.requires_grad)
     logger.info(
@@ -270,7 +266,7 @@ def main() -> None:
         int(adjacency.sum() - bundle.num_nodes),
     )
     logger.info("MODEL/START | params=%d", parameter_count)
-    # 第二阶段：网络输出每个样本属于各根因类型的概率。
+    # Stage 2: estimate cause-type probabilities.
     final_epoch, best_epoch = train_type_model(
         model, bundle, adjacency, active_indices, args, device, logger
     )
@@ -282,8 +278,8 @@ def main() -> None:
         bundle.loaders["test"].dataset.rows.iloc[row_indices].reset_index(drop=True)
     )
 
-    # 第三阶段：在根因类型内部定位具体线路、母线、负荷或外部电网。
-    # 定位器只使用训练集拟合；测试集仅用于最终评价。
+    # Stage 3: localize lines, buses, loads, or the external grid.
+    # Entity localizers use training data only; test data are evaluation-only.
     frame, _, evidence, removed, localization_edges = build_localization_features(
         data_path, causes, window=8, seed=args.seed, dynotears_steps=30
     )
@@ -306,7 +302,7 @@ def main() -> None:
         args.entity_trees,
         logger,
     )
-    # 两套预处理都来自同一原始 CSV，用三元键将神经网络测试行与定位特征对齐。
+    # Align neural test rows and localization features with a three-field key.
     row_lookup = {
         (str(row.timestamp), str(row.grid_id), str(row.event_id)): index
         for index, row in frame.iterrows()
@@ -318,7 +314,7 @@ def main() -> None:
         ]
     )
     candidates = build_candidate_schema(args.dataset, causes)
-    # 联合分数 P(具体实体) = P(根因类型) × P(实体 | 根因类型)。
+    # Joint score: P(entity, cause) = P(cause) * P(entity | cause).
     entity_scores = combine_type_and_entity_scores(
         entity_features[localization_rows],
         type_scores,
@@ -331,7 +327,7 @@ def main() -> None:
     metrics = localization_metrics(entity_labels, entity_scores)
     result = {
         "Dataset": args.dataset,
-        "Model": f"LineRCA-GAT-{args.icd_method.upper()}-ICD",
+        "Model": f"LineRCA-GAT-{args.rce_method.upper()}-RCE",
         "Ablation": args.ablation,
         "Layers": args.layers,
         "Candidates": len(candidates),
@@ -339,13 +335,13 @@ def main() -> None:
         "Epochs": final_epoch,
         "BestEpoch": best_epoch,
         "Params": parameter_count,
-        "DmOmega": float(model.icd.omega.detach()) if hasattr(model.icd, "omega") else np.nan,
-        "ICDRunLength": args.icd_run_length,
+        "DmOmega": float(model.rce.omega.detach()) if hasattr(model.rce, "omega") else np.nan,
+        "RCERunLength": args.rce_run_length,
         "DyNOTEARSQuantile": args.dynotears_quantile,
         "Seconds": time.perf_counter() - start_time,
         **metrics,
     }
-    # 保存完整实验产物，确保论文结果可以复查和复现。
+    # Save metrics, predictions, and the checkpoint for reproducibility.
     pd.DataFrame([result]).to_csv(result_dir / "metrics.csv", index=False)
 
     ranking = np.argsort(-entity_scores, axis=1)[:, :10]
@@ -353,14 +349,14 @@ def main() -> None:
     predictions["true_entities"] = ["+".join(entities) for entities in true_entities]
     for rank in range(10):
         predictions[f"rank_{rank + 1}"] = [candidates[index] for index in ranking[:, rank]]
-    predictions[["weight_gat_mce", "weight_icd"]] = fusion_weights
+    predictions[["weight_cpe", "weight_rce"]] = fusion_weights
     predictions.to_csv(result_dir / "top10_predictions.csv", index=False)
     torch.save(
         {
             "model": model.state_dict(),
             "adjacency": adjacency.cpu(),
             "causes": causes,
-            "ceaf_gamma": float(torch.sigmoid(model.fusion.gamma_logit).detach()),
+            "aef_gamma": float(torch.sigmoid(model.fusion.gamma_logit).detach()),
         },
         result_dir / "best_model.pt",
     )

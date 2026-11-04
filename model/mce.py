@@ -1,12 +1,12 @@
-"""MCE（Measurement Consistency Evidence）测量一致性证据分支。"""
+"""Measurement-consistency evidence (MCE) branch."""
 import torch
 from torch import nn
 
 
 class MeasurementConsistencyBranch(nn.Module):
-    """汇聚能量平衡、计量差额、电压和线路状态等一致性特征。
+    """Aggregate energy, metering, voltage, and line-state consistency.
 
-    输入 [B,T,C]，输出 [B,根因类型数]。
+    Input shape is [batch, time, features]; output shape is [batch, causes].
     """
     def __init__(self, input_dim, hidden_dim, num_causes):
         super().__init__()
@@ -16,7 +16,7 @@ class MeasurementConsistencyBranch(nn.Module):
         )
 
     def forward(self, x):
-        # 当前状态表示故障时刻；均值/标准差/最大值/趋势描述窗口背景与变化。
+        # Current state and window statistics describe background and change.
         mean = x.mean(1)
         std = x.std(1, unbiased=False)
         maximum = x.abs().amax(1)
