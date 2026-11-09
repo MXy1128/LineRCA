@@ -4,7 +4,7 @@
 
 GridRCA is an entity-ranking framework for identifying the initiating causes of technical, non-technical, and concurrent line-loss anomalies in distribution networks. It separates causal propagation evidence (CPE) from robust change evidence (RCE) and combines them through adaptive evidence fusion (AEF). The repository contains the English-language source code, generated benchmark data, data codebook, fixed software environment, and commands needed to reproduce the experiments reported in the accompanying PeerJ Computer Science AI Application article.
 
-The implementation is hosted at <https://github.com/MXy1128/LineRCA>. The repository URL retains its original path, but the method and accompanying article are named **GridRCA**. Release v1.0.2 is archived at <https://doi.org/10.5281/zenodo.23943765>.
+The implementation is hosted at <https://github.com/MXy1128/LineRCA>. The repository URL retains its original path, but the method and accompanying article are named **GridRCA**. A permanent archive is available at <https://doi.org/10.5281/zenodo.23943765>.
 
 ## Dataset information
 
@@ -75,7 +75,7 @@ git clone https://github.com/MXy1128/LineRCA.git
 cd LineRCA
 ```
 
-Alternatively, download and extract the archived v1.0.2 release from Zenodo.
+Alternatively, download and extract the permanent archive from Zenodo.
 
 ### 2. Create the software environment
 
@@ -180,7 +180,7 @@ Each run creates a timestamped directory under `results/gat_entity_localization/
 - Chronological splits are stored in each generated dataset.
 - Scalers, DyNOTEARS, and entity localizers are fitted without test data.
 - Every training run records arguments, logs, metrics, predictions, and a checkpoint.
-- The archived v1.0.2 release corresponds to commit `2d340b71fb42e503e61ae4b726c4fd087e2225b7`.
+- The GitHub repository and permanent Zenodo archive provide stable access to the released code and data.
 
 ## Citations
 
